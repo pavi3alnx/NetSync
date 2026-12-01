@@ -6,8 +6,11 @@ import com.netsync.client.ClientDispatcher;
 import com.netsync.client.ClientPresenceAdapter;
 import com.netsync.client.CommandRegistry;
 import com.netsync.client.TcpClient;
+import com.netsync.common.ClientConnectionPolicy;
 import com.netsync.common.ErrorCode;
 import com.netsync.common.MessageBody;
+import com.netsync.common.NetworkAddressPolicy;
+import com.netsync.common.NetworkMode;
 import com.netsync.common.PresenceState;
 import com.netsync.common.ProtocolLimits;
 import com.netsync.common.SessionView;
@@ -76,6 +79,7 @@ public final class ClientSessionController implements AutoCloseable {
     private ClientModels.ConnectionPhase phase = ClientModels.ConnectionPhase.DISCONNECTED;
     private SessionView currentSession;
     private UUID currentGeneration;
+    private NetworkMode currentMode = NetworkMode.LOCAL;
     private String currentHost = ProtocolLimits.BIND_ADDRESS;
     private int currentTcpPort = ProtocolLimits.TCP_PORT;
     private int currentUdpPort = ProtocolLimits.UDP_PORT;
@@ -154,11 +158,20 @@ public final class ClientSessionController implements AutoCloseable {
     }
 
     /**
-     * Combined connect-and-login executed off the JavaFX thread.
+     * Combined connect-and-login in Local Mode executed off the JavaFX thread.
+     */
+    public CompletableFuture<SessionView> connectAndLogin(
+            String host, int tcpPort, int udpPort, String username, char[] password) {
+        return connectAndLogin(NetworkMode.LOCAL, false, host, tcpPort, udpPort, username, password);
+    }
+
+    /**
+     * Combined connect-and-login executed off the JavaFX thread with explicit Local or LAN policy.
      * Collects credentials upfront so the server's 10-second login deadline is respected.
      * Clears the caller's password buffer in all cases.
      */
     public CompletableFuture<SessionView> connectAndLogin(
+            NetworkMode mode, boolean lanAcknowledged,
             String host, int tcpPort, int udpPort, String username, char[] password) {
         char[] ownedPassword = password == null ? null : Arrays.copyOf(password, password.length);
         if (password != null) {
@@ -166,9 +179,19 @@ public final class ClientSessionController implements AutoCloseable {
         }
         CompletableFuture<SessionView> future = new CompletableFuture<>();
         try {
+            NetworkMode effectiveMode = mode == null ? NetworkMode.LOCAL : mode;
+            ClientConnectionPolicy policy = effectiveMode == NetworkMode.LAN
+                    ? ClientConnectionPolicy.lan(lanAcknowledged)
+                    : ClientConnectionPolicy.local();
             String trimmedHost = host == null ? "" : host.trim();
             if (trimmedHost.isEmpty()) {
                 throw new IllegalArgumentException("Server host is required.");
+            }
+            if (trimmedHost.indexOf(':') >= 0) {
+                throw new IllegalArgumentException("IPv6 addresses are not supported; enter an IPv4 address.");
+            }
+            if (NetworkAddressPolicy.isIpv4LiteralCandidate(trimmedHost)) {
+                policy.validateConnectedAddress(NetworkAddressPolicy.parseIpv4Literal(trimmedHost));
             }
             if (tcpPort < 1 || tcpPort > 65535) {
                 throw new IllegalArgumentException("TCP port must be between 1 and 65535.");
@@ -198,24 +221,29 @@ public final class ClientSessionController implements AutoCloseable {
                     throw new IllegalStateException("Previous session is still logging out; wait a moment and try again.");
                 }
                 phase = ClientModels.ConnectionPhase.CONNECTING;
+                currentMode = effectiveMode;
                 currentHost = trimmedHost;
                 currentTcpPort = tcpPort;
                 currentUdpPort = udpPort;
                 pendingLoginFuture = future;
             }
-            emitPhase(ClientModels.ConnectionPhase.CONNECTING, null, "Connecting to " + trimmedHost + ":" + tcpPort + "...");
+            emitPhase(ClientModels.ConnectionPhase.CONNECTING, null,
+                    "Connecting (" + effectiveMode + ") to " + trimmedHost + ":" + tcpPort + "...");
 
             backgroundOps.execute(() -> {
                 try {
-                    if (transport.state() != TcpClient.State.DISCONNECTED) {
-                        transport.disconnect();
-                    }
+                    // Always await prior reader/writer termination even after state transitioned to DISCONNECTED.
+                    transport.disconnect();
                     presence.setUdpPort(udpPort);
-                    transport.connect(trimmedHost, tcpPort);
+                    connectWithBriefStopWait(trimmedHost, tcpPort, udpPort, policy);
                     UUID generation = transport.connectionId().orElseThrow(() ->
                             new IOException("Connection closed before authentication could begin."));
+                    String actualPeer = transport.connectedEndpoint()
+                            .map(ep -> ep.peerAddress().getHostAddress())
+                            .orElse(trimmedHost);
                     synchronized (lock) {
                         currentGeneration = generation;
+                        currentHost = actualPeer;
                     }
                     dispatcher.setActiveGeneration(generation);
                     authentication.login(trimmedUser, ownedPassword);
@@ -893,6 +921,29 @@ public final class ClientSessionController implements AutoCloseable {
         };
     }
 
+    private void connectWithBriefStopWait(
+            String host, int tcpPort, int udpPort, ClientConnectionPolicy policy) throws IOException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+        while (true) {
+            try {
+                transport.connect(host, tcpPort, udpPort, policy);
+                return;
+            } catch (IllegalStateException busy) {
+                if (busy.getMessage() == null
+                        || !busy.getMessage().contains("Previous connection is still stopping")
+                        || System.nanoTime() >= deadline) {
+                    throw busy;
+                }
+                try {
+                    Thread.sleep(10);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw busy;
+                }
+            }
+        }
+    }
+
     private static String mapConnectLoginFailure(Exception failure) {
         if (failure instanceof CommandRegistry.InputException input) {
             return input.getMessage();
@@ -929,6 +980,7 @@ public final class ClientSessionController implements AutoCloseable {
         synchronized (lock) { return transferHistoryLocked(); }
     }
 
+    public NetworkMode currentMode() { synchronized (lock) { return currentMode; } }
     public String currentHost() { synchronized (lock) { return currentHost; } }
     public int currentTcpPort() { synchronized (lock) { return currentTcpPort; } }
     public int currentUdpPort() { synchronized (lock) { return currentUdpPort; } }

@@ -20,8 +20,7 @@ import java.util.function.Supplier;
 
 /** Phase 5A application owner: real authentication over the single loopback TCP transport. */
 public final class NetSyncServerApplication implements AutoCloseable {
-    static final String WARNING = "INSECURE DEMO: loopback only; use disposable credentials. "
-            + "No transport confidentiality; unsuitable for untrusted networks or deployment.";
+    static final String WARNING = NetworkAddressPolicy.LOCAL_WARNING;
     private static final System.Logger LOG = System.getLogger(NetSyncServerApplication.class.getName());
     private enum State { NEW, RUNNING, CLOSED }
 
@@ -31,14 +30,21 @@ public final class NetSyncServerApplication implements AutoCloseable {
                          BiConsumer<ConnectionContext, FileChunk> chunks);
     }
 
+    @FunctionalInterface
+    interface NetworkServerFactory {
+        NioServer create(ServerNetworkConfig networkConfig, NioServer.HandlerFactory handlers,
+                         BiConsumer<ConnectionContext, FileChunk> chunks);
+    }
+
     private final DemoServerConfig config;
     private final SessionRegistryImpl sessions = new SessionRegistryImpl();
     private final AuthService authentication;
     private final AuthorizationServiceImpl authorization;
-    private final ServerFactory serverFactory;
+    private final NetworkServerFactory serverFactory;
     private final Supplier<TransferWorkerPool> workerFactory;
     private final Supplier<SafeFileStorage> transferStorageFactory;
     private final Supplier<Long> transferClock;
+    private final NetworkInterfaceDiscovery interfaceDiscovery;
     private TransferWorkerPool workers;
     private NioServer server;
     private State state = State.NEW;
@@ -80,6 +86,18 @@ public final class NetSyncServerApplication implements AutoCloseable {
                              HeartbeatTracker.TimeSource presenceClock,
                              Supplier<SafeFileStorage> transferStorageFactory,
                              Supplier<Long> transferClock) {
+        this(config, credentials,
+                adaptFactory(Objects.requireNonNull(serverFactory)),
+                workerFactory, presenceClock, transferStorageFactory, transferClock,
+                NetworkInterfaceDiscovery.system());
+    }
+
+    NetSyncServerApplication(DemoServerConfig config, CredentialStore credentials,
+                             NetworkServerFactory serverFactory, Supplier<TransferWorkerPool> workerFactory,
+                             HeartbeatTracker.TimeSource presenceClock,
+                             Supplier<SafeFileStorage> transferStorageFactory,
+                             Supplier<Long> transferClock,
+                             NetworkInterfaceDiscovery interfaceDiscovery) {
         this.config = Objects.requireNonNull(config);
         Objects.requireNonNull(credentials);
         if (credentials.accountCount() == 0 || credentials.accountCount() > ProtocolLimits.MAX_CONNECTIONS)
@@ -91,17 +109,31 @@ public final class NetSyncServerApplication implements AutoCloseable {
         this.presenceClock = Objects.requireNonNull(presenceClock);
         this.transferStorageFactory = Objects.requireNonNull(transferStorageFactory);
         this.transferClock = Objects.requireNonNull(transferClock);
+        this.interfaceDiscovery = Objects.requireNonNull(interfaceDiscovery);
     }
 
-    /** Single-use owner; create another instance to restart. Returns after a successful TCP bind. */
+    private static NetworkServerFactory adaptFactory(ServerFactory legacy) {
+        return (networkConfig, handlers, chunks) -> {
+            if (networkConfig.mode() == NetworkMode.LAN) {
+                return new NioServer(networkConfig, handlers, chunks);
+            }
+            return legacy.create(networkConfig.tcpPort(), handlers, chunks);
+        };
+    }
+
+    /** Single-use owner; create another instance to restart. Returns after a successful TCP and UDP bind. */
     public synchronized void start() throws IOException {
         if (state != State.NEW) throw new IllegalStateException("Application already started or closed");
-        LOG.log(System.Logger.Level.WARNING, WARNING);
+        ServerNetworkConfig networkConfig = config.networkConfig();
+        LOG.log(System.Logger.Level.WARNING, NetworkAddressPolicy.warningFor(networkConfig.mode()));
         try {
+            if (networkConfig.mode() == NetworkMode.LAN) {
+                interfaceDiscovery.requireActiveLocalIpv4(networkConfig.inetAddress());
+            }
             workers = Objects.requireNonNull(workerFactory.get());
             transferStorage = Objects.requireNonNull(transferStorageFactory.get());
             AtomicReference<FileTransferCoordinator> coordinatorRef = new AtomicReference<>();
-            server = Objects.requireNonNull(serverFactory.create(config.port(), nio -> {
+            server = Objects.requireNonNull(serverFactory.create(networkConfig, nio -> {
                 nio.withSessionRegistry(sessions);
                 publisher = new PresenceEventPublisher(nio.selectorTasks(), sessions, nio);
                 presence = new HeartbeatTracker(presenceClock, publisher, sessions, authentication::isPresenceTokenValid);
@@ -150,8 +182,7 @@ public final class NetSyncServerApplication implements AutoCloseable {
                 if (coordinator == null) reject(server, context, chunk.messageId(), chunk.transferId(), ErrorCode.INVALID_REQUEST);
                 else coordinator.handleChunk(context, chunk);
             }));
-            udp = new UdpPresenceService(new InetSocketAddress(ProtocolLimits.BIND_ADDRESS, config.udpPort()),
-                    presence, publisher::retryPending);
+            udp = new UdpPresenceService(networkConfig, presence, publisher::retryPending);
             // Reserve UDP without loops first; TCP only starts once both sockets can bind.
             udp.bind();
             boundUdpPort = udp.getLocalAddress().getPort();
@@ -186,6 +217,12 @@ public final class NetSyncServerApplication implements AutoCloseable {
     public synchronized int port() { return server == null ? -1 : server.port(); }
     public synchronized boolean isRunning() { return state == State.RUNNING && server.isRunning() && udp.isRunning(); }
     public synchronized int udpPort() { return boundUdpPort; }
+    public NetworkMode networkMode() { return config.networkMode(); }
+    public String bindAddress() { return config.bindAddress(); }
+    public synchronized InetSocketAddress tcpLocalAddress() { return server == null ? null : server.localAddress(); }
+    public synchronized InetSocketAddress udpLocalAddress() {
+        return udp == null || !udp.isRunning() ? null : udp.getLocalAddress();
+    }
     HeartbeatTracker presenceTracker() { return presence; }
     long decodedHeartbeatsForTest() { return udp == null ? 0 : udp.decodedHeartbeatCountForTesting(); }
     public synchronized IOException failure() { return server == null ? null : server.failure(); }
@@ -238,14 +275,18 @@ public final class NetSyncServerApplication implements AutoCloseable {
     public static void main(String[] args) {
         try {
             DemoServerConfig config = DemoServerConfig.parse(args);
-            System.err.println(WARNING);
+            System.err.println(NetworkAddressPolicy.warningFor(config.networkMode()));
+            if (config.networkMode() == NetworkMode.LAN) {
+                NetworkInterfaceDiscovery.system().requireActiveLocalIpv4(config.networkConfig().inetAddress());
+            }
             CredentialStore credentials = DemoAccounts.read(config, System.console());
             try (NetSyncServerApplication application = new NetSyncServerApplication(config, credentials)) {
                 Thread hook = new Thread(application::close, "netsync-app-shutdown");
                 Runtime.getRuntime().addShutdownHook(hook);
                 try {
                     application.start();
-                    System.out.println("NetSync server listening on 127.0.0.1 TCP " + application.port()
+                    System.out.println("NetSync server (" + application.networkMode() + ") listening on "
+                            + application.bindAddress() + " TCP " + application.port()
                             + ", UDP " + application.udpPort());
                     while (application.isRunning()) Thread.sleep(250);
                     if (application.failure() != null) throw new IOException("TCP server stopped unexpectedly");
@@ -259,7 +300,7 @@ public final class NetSyncServerApplication implements AutoCloseable {
             Thread.currentThread().interrupt();
         } catch (IOException | RuntimeException failure) {
             // Never print arbitrary exception messages, causes, arguments or credential material.
-            System.err.println("Server startup/runtime failed. Check demo options, console and TCP port.");
+            System.err.println("Server startup/runtime failed. Check demo options, bind address, console and ports.");
             System.exit(1);
         }
     }

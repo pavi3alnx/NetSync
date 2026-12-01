@@ -2,6 +2,7 @@ package com.netsync.server;
 
 import com.netsync.common.*;
 import java.io.IOException;
+import java.net.Inet4Address;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.channels.*;
@@ -16,7 +17,7 @@ import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 
-/** Single-use, loopback TCP transport. Callbacks run on the selector thread and must not block. */
+/** Single-use, non-blocking TCP transport. Callbacks run on the selector thread and must not block. */
 public final class NioServer implements AutoCloseable, OutboundSink, ConnectionCloser {
     @FunctionalInterface
     public interface HandlerFactory {
@@ -27,6 +28,7 @@ public final class NioServer implements AutoCloseable, OutboundSink, ConnectionC
     private static final int FRAME_BUDGET = 32;
     private static final int BYTE_BUDGET = 256 * 1024;
     private static final int TASK_BUDGET = 32;
+    private final Inet4Address bindAddress;
     private final int port;
     private final LongSupplier nanoTime;
     private final MessageHandler messages;
@@ -43,6 +45,7 @@ public final class NioServer implements AutoCloseable, OutboundSink, ConnectionC
     private volatile boolean running;
     private volatile IOException failure;
     private volatile int localPort = -1;
+    private volatile InetSocketAddress boundAddress;
 
     /** No business handlers: recognized JSON operations receive INVALID_REQUEST. */
     public NioServer() { this(ProtocolLimits.TCP_PORT); }
@@ -69,11 +72,23 @@ public final class NioServer implements AutoCloseable, OutboundSink, ConnectionC
         this(port, handlerFactory, chunks, System::nanoTime);
     }
 
+    /** Explicitly configured bind address (Local loopback or opted-in LAN private IPv4). */
+    public NioServer(ServerNetworkConfig networkConfig, HandlerFactory handlerFactory,
+                     BiConsumer<ConnectionContext, FileChunk> chunks) {
+        this(networkConfig, handlerFactory, chunks, System::nanoTime);
+    }
+
     /** Package-private monotonic clock seam; production deadlines remain unchanged. */
     NioServer(int port, HandlerFactory handlerFactory,
               BiConsumer<ConnectionContext, FileChunk> chunks, LongSupplier nanoTime) {
-        if (port < 0 || port > 65535) throw new IllegalArgumentException("Invalid TCP port");
-        this.port = port;
+        this(ServerNetworkConfig.local(port, ProtocolLimits.UDP_PORT, true), handlerFactory, chunks, nanoTime);
+    }
+
+    NioServer(ServerNetworkConfig networkConfig, HandlerFactory handlerFactory,
+              BiConsumer<ConnectionContext, FileChunk> chunks, LongSupplier nanoTime) {
+        Objects.requireNonNull(networkConfig, "networkConfig");
+        this.bindAddress = networkConfig.inetAddress();
+        this.port = networkConfig.tcpPort();
         this.nanoTime = Objects.requireNonNull(nanoTime);
         this.messages = Objects.requireNonNull(handlerFactory).create(this);
         Objects.requireNonNull(this.messages, "Handler factory returned null");
@@ -114,9 +129,11 @@ public final class NioServer implements AutoCloseable, OutboundSink, ConnectionC
             selector = Selector.open();
             listener = ServerSocketChannel.open();
             listener.configureBlocking(false);
-            listener.bind(new InetSocketAddress(ProtocolLimits.BIND_ADDRESS, port));
+            listener.bind(new InetSocketAddress(bindAddress, port));
             listener.register(selector, SelectionKey.OP_ACCEPT);
-            localPort = ((InetSocketAddress) listener.getLocalAddress()).getPort();
+            InetSocketAddress bound = (InetSocketAddress) listener.getLocalAddress();
+            boundAddress = bound;
+            localPort = bound.getPort();
             running = true;
             thread = new Thread(this::runLoop, "netsync-tcp-selector");
             tasks.start(thread);
@@ -130,6 +147,8 @@ public final class NioServer implements AutoCloseable, OutboundSink, ConnectionC
     }
 
     public int port() { return localPort; }
+    public InetSocketAddress localAddress() { return boundAddress; }
+    public String bindAddress() { return bindAddress.getHostAddress(); }
     public boolean isRunning() { return running; }
     /** Listener/selector failures are observable; individual client failures are isolated. */
     public IOException failure() { return failure; }

@@ -63,15 +63,15 @@ The existing CLI entry points (`com.netsync.app.NetSyncServerApplication` and `c
 
 ### Server Configuration & Lifecycle
 1. Open the **NetSync Server** dashboard.
-2. Confirm the fixed loopback bind address (`127.0.0.1`), TCP port (`5050`), and UDP presence port (`5051`).
-3. Check **Acknowledge local-only unencrypted demo (`--insecure-demo`)**.
+2. **Local Mode (Default)**: Confirm **Local Mode (Loopback)** is selected (`127.0.0.1`), TCP port (`5050`), and UDP presence port (`5051`). *(For multi-laptop LAN setup, switch to **LAN Mode (Private IPv4)**, select an active private IPv4 interface, and follow [docs/lan-deployment-guide.md](lan-deployment-guide.md).)*
+3. Check **Acknowledge local/demo unencrypted operation (`--insecure-demo`)** (and the LAN acknowledgement checkbox if using LAN Mode).
 4. Enter disposable passwords for `alice`, `bob`, and `carol` (or add/remove account rows). Passwords are never saved to disk.
-5. Click **Start Server**. Verify the status badge changes to **RUNNING**, TCP/UDP endpoints show `127.0.0.1:5050` and `127.0.0.1:5051`, and uptime begins ticking.
+5. Click **Start Server**. Verify the status badge changes to **RUNNING**, **Network Mode**, **TCP Endpoint**, and **UDP Presence** update, and uptime begins ticking. Use **Copy Connection Info** to share non-sensitive connection details.
 6. Use **Stop Server** and **Restart** to demonstrate clean socket release and port reuse.
 
 ### Client Login & Authentication
 1. Open a **NetSync Client** window.
-2. Keep defaults (`127.0.0.1`, TCP `5050`, UDP `5051`).
+2. **Local Mode (Default)**: Keep defaults (`127.0.0.1`, TCP `5050`, UDP `5051`). *(For LAN servers, select **LAN Mode (Private IPv4)**, enter the server IPv4 address, and check the unencrypted LAN acknowledgement.)*
 3. Demonstrate invalid credentials first (verify error banner and cleared password field).
 4. Enter valid disposable credentials (e.g., `alice`) and click **Connect & Sign In**.
 5. Open additional client windows for `bob` and `carol` and sign them in.
@@ -140,7 +140,7 @@ The existing CLI entry points (`com.netsync.app.NetSyncServerApplication` and `c
 
 ## 7. Known Security and Operational Limitations
 
-- **Loopback-only unencrypted demo**: Binds exclusively to `127.0.0.1` with no TLS/DTLS encryption and no LAN/remote host support. Unsuitable for untrusted networks or production deployment.
+- **Unencrypted demonstration transport (Local and LAN Modes)**: Local Mode binds strictly to `127.0.0.1`; LAN Mode requires explicit opt-in and binds strictly to an operator-selected RFC 1918 private IPv4 interface. Neither mode provides TLS/DTLS transport encryption. Unsuitable for untrusted networks or production deployment. See [docs/lan-deployment-guide.md](lan-deployment-guide.md) for trusted-network and firewall requirements.
 - **JavaFX `PasswordField` memory limitation**: While backend `char[]` password buffers are zeroed in `finally` blocks, JavaFX `PasswordField` stores immutable `String` values internally that cannot be cryptographically erased from JVM heap memory.
 - **Presence is advisory**: UDP heartbeat expiry marks a user `OFFLINE` after 15 seconds without revoking an otherwise valid TCP session.
 - **Safe generated filenames**: Received files are saved as `<transferId>.bin` under `data/uploads/clients/<clientId>/` to prevent path-traversal attacks. Use **Save As...** to export a verified copy under the validated original filename without overwriting existing files.

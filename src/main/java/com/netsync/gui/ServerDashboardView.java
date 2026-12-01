@@ -1,21 +1,29 @@
 package com.netsync.gui;
 
-import com.netsync.app.NetSyncServerApplication;
+import com.netsync.common.NetworkAddressPolicy;
+import com.netsync.common.NetworkInterfaceDiscovery;
+import com.netsync.common.NetworkMode;
 import com.netsync.common.PresenceState;
 import com.netsync.common.ProtocolLimits;
 import javafx.animation.KeyFrame;
 import javafx.animation.Timeline;
+import javafx.application.Platform;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
 import javafx.scene.control.Button;
 import javafx.scene.control.CheckBox;
+import javafx.scene.control.ComboBox;
 import javafx.scene.control.Label;
 import javafx.scene.control.ListCell;
 import javafx.scene.control.ListView;
 import javafx.scene.control.PasswordField;
+import javafx.scene.control.RadioButton;
 import javafx.scene.control.ScrollPane;
 import javafx.scene.control.TextField;
+import javafx.scene.control.ToggleGroup;
 import javafx.scene.control.Tooltip;
+import javafx.scene.input.Clipboard;
+import javafx.scene.input.ClipboardContent;
 import javafx.scene.layout.BorderPane;
 import javafx.scene.layout.FlowPane;
 import javafx.scene.layout.HBox;
@@ -24,6 +32,7 @@ import javafx.scene.layout.Region;
 import javafx.scene.layout.VBox;
 import javafx.scene.shape.Circle;
 import javafx.util.Duration;
+import javafx.util.StringConverter;
 
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
@@ -71,18 +80,31 @@ public final class ServerDashboardView extends BorderPane {
 
     private final Label statusBadge = new Label("STOPPED");
     private final Label statusDetailLabel = new Label("Configure disposable demo accounts and start the server.");
+    private final Label statusModeLabel = new Label("Loopback 127.0.0.1 • Unencrypted Local Demo");
+    private final Label warningText = new Label(NetworkAddressPolicy.LOCAL_WARNING);
+    private final ToggleGroup modeGroup = new ToggleGroup();
+    private final RadioButton localModeRadio = new RadioButton("Local Mode (Loopback)");
+    private final RadioButton lanModeRadio = new RadioButton("LAN Mode (Private IPv4)");
+    private final ComboBox<NetworkInterfaceDiscovery.DiscoveredInterface> interfaceCombo = new ComboBox<>();
+    private final Button refreshInterfacesButton = new Button("Refresh");
+    private final TextField bindField = new TextField(ProtocolLimits.BIND_ADDRESS);
+    private VBox bindBox;
+    private VBox interfaceBox;
     private final TextField tcpPortField = new TextField(String.valueOf(ProtocolLimits.TCP_PORT));
     private final TextField udpPortField = new TextField(String.valueOf(ProtocolLimits.UDP_PORT));
-    private final CheckBox insecureDemoCheck = new CheckBox("Acknowledge local-only unencrypted demo (--insecure-demo)");
+    private final CheckBox insecureDemoCheck = new CheckBox("Acknowledge local/demo unencrypted operation (--insecure-demo)");
+    private final CheckBox lanAckCheck = new CheckBox("Acknowledge unencrypted LAN operation on trusted private network (--lan)");
     private final VBox accountsContainer = new VBox(8);
     private final List<AccountRowControls> accountRows = new ArrayList<>();
     private final Button addAccountButton = new Button("+ Add Account");
     private final Button startButton = new Button("Start Server");
     private final Button stopButton = new Button("Stop Server");
     private final Button restartButton = new Button("Restart");
+    private final Button copyInfoButton = new Button("Copy Connection Info");
     private final Label errorBannerLabel = new Label();
     private final HBox errorBanner = new HBox(errorBannerLabel);
 
+    private final Label modeMetricValue = new Label("LOCAL");
     private final Label tcpMetricValue = new Label("127.0.0.1:5050");
     private final Label udpMetricValue = new Label("127.0.0.1:5051");
     private final Label accountsMetricValue = new Label("0");
@@ -92,6 +114,7 @@ public final class ServerDashboardView extends BorderPane {
 
     private final ListView<ServerModels.MonitoredSession> sessionsList = new ListView<>();
     private final ListView<ServerModels.ActivityLogEntry> logList = new ListView<>();
+    private ServerModels.ServerSnapshot lastSnapshot;
 
     public ServerDashboardView(ServerDashboardController controller) {
         this.controller = controller;
@@ -146,8 +169,11 @@ public final class ServerDashboardView extends BorderPane {
         stopButton.setDisable(true);
         restartButton.setMinWidth(Region.USE_PREF_SIZE);
         restartButton.setDisable(true);
+        copyInfoButton.setMinWidth(Region.USE_PREF_SIZE);
+        copyInfoButton.setDisable(true);
+        copyInfoButton.setTooltip(new Tooltip("Copy actual host, TCP/UDP ports, and mode for team clients"));
 
-        HBox controls = new HBox(8, startButton, stopButton, restartButton);
+        HBox controls = new HBox(8, copyInfoButton, startButton, stopButton, restartButton);
         controls.setAlignment(Pos.CENTER_RIGHT);
 
         HBox bar = new HBox(14, titleBox, statusBadge, spacer, controls);
@@ -158,19 +184,21 @@ public final class ServerDashboardView extends BorderPane {
 
     private HBox buildMainContent() {
         VBox leftConfig = buildConfigurationPanel();
-        leftConfig.setPrefWidth(435);
-        leftConfig.setMinWidth(385);
+        ScrollPane leftScroll = new ScrollPane(leftConfig);
+        leftScroll.setFitToWidth(true);
+        leftScroll.setHbarPolicy(ScrollPane.ScrollBarPolicy.NEVER);
+        leftScroll.setPrefWidth(455);
+        leftScroll.setMinWidth(405);
 
         VBox rightMonitor = buildMonitoringPanel();
         HBox.setHgrow(rightMonitor, Priority.ALWAYS);
 
-        HBox body = new HBox(16, leftConfig, rightMonitor);
+        HBox body = new HBox(16, leftScroll, rightMonitor);
         body.setPadding(new Insets(16));
         return body;
     }
 
     private VBox buildConfigurationPanel() {
-        Label warningText = new Label(NetSyncServerApplication.demoWarning());
         warningText.setWrapText(true);
         warningText.setMaxWidth(Double.MAX_VALUE);
         warningText.setMinHeight(Region.USE_PREF_SIZE);
@@ -190,14 +218,50 @@ public final class ServerDashboardView extends BorderPane {
         Label netHeader = new Label("Network Configuration");
         netHeader.getStyleClass().add("section-title");
 
-        TextField bindField = new TextField(ProtocolLimits.BIND_ADDRESS);
+        localModeRadio.setToggleGroup(modeGroup);
+        lanModeRadio.setToggleGroup(modeGroup);
+        localModeRadio.setSelected(true);
+        HBox modeRow = new HBox(16, localModeRadio, lanModeRadio);
+        modeRow.setAlignment(Pos.CENTER_LEFT);
+
         bindField.setEditable(false);
         bindField.setTooltip(new Tooltip("Fixed loopback-only demonstration address"));
+
+        interfaceCombo.setPromptText("Select a local IPv4 interface...");
+        interfaceCombo.setMaxWidth(Double.MAX_VALUE);
+        interfaceCombo.setConverter(new StringConverter<>() {
+            @Override
+            public String toString(NetworkInterfaceDiscovery.DiscoveredInterface item) {
+                return item == null ? "" : item.displayLabel();
+            }
+
+            @Override
+            public NetworkInterfaceDiscovery.DiscoveredInterface fromString(String s) {
+                return null;
+            }
+        });
+        interfaceCombo.setCellFactory(lv -> new ListCell<>() {
+            @Override
+            protected void updateItem(NetworkInterfaceDiscovery.DiscoveredInterface item, boolean empty) {
+                super.updateItem(item, empty);
+                setText(empty || item == null ? null : item.displayLabel());
+            }
+        });
+        refreshInterfacesButton.setMinWidth(Region.USE_PREF_SIZE);
+        HBox.setHgrow(interfaceCombo, Priority.ALWAYS);
+        HBox ifaceRow = new HBox(8, interfaceCombo, refreshInterfacesButton);
+        ifaceRow.setAlignment(Pos.CENTER_LEFT);
 
         tcpPortField.setPromptText("5050");
         udpPortField.setPromptText("5051");
 
-        VBox bindBox = labeledField("Bind Address (Fixed Loopback)", bindField);
+        bindBox = labeledField("Bind Address (Fixed Loopback)", bindField);
+        Label ifaceLbl = new Label("LAN Network Interface (Explicit Selection Required)");
+        ifaceLbl.getStyleClass().add("subsection-title");
+        interfaceBox = new VBox(4, ifaceLbl, ifaceRow);
+        interfaceBox.setVisible(false);
+        interfaceBox.setManaged(false);
+
         VBox tcpBox = labeledField("TCP Port", tcpPortField);
         VBox udpBox = labeledField("UDP Presence Port", udpPortField);
         HBox portRow = new HBox(10, tcpBox, udpBox);
@@ -205,9 +269,15 @@ public final class ServerDashboardView extends BorderPane {
         HBox.setHgrow(udpBox, Priority.ALWAYS);
 
         insecureDemoCheck.setWrapText(true);
+        insecureDemoCheck.setMinHeight(Region.USE_PREF_SIZE);
+        lanAckCheck.setWrapText(true);
+        lanAckCheck.setMinHeight(Region.USE_PREF_SIZE);
+        lanAckCheck.setVisible(false);
+        lanAckCheck.setManaged(false);
 
-        VBox netCard = new VBox(10, netHeader, bindBox, portRow, insecureDemoCheck);
+        VBox netCard = new VBox(10, netHeader, modeRow, bindBox, interfaceBox, portRow, insecureDemoCheck, lanAckCheck);
         netCard.getStyleClass().add("card");
+        netCard.setMinHeight(Region.USE_PREF_SIZE);
 
         Label accHeader = new Label("Disposable Demo Accounts");
         accHeader.getStyleClass().add("section-title");
@@ -221,7 +291,8 @@ public final class ServerDashboardView extends BorderPane {
         accountsContainer.setPadding(new Insets(0, 8, 0, 0));
         ScrollPane accScroll = new ScrollPane(accountsContainer);
         accScroll.setFitToWidth(true);
-        accScroll.setPrefViewportHeight(210);
+        accScroll.setPrefViewportHeight(180);
+        accScroll.setMinHeight(120);
         VBox.setVgrow(accScroll, Priority.ALWAYS);
 
         VBox accCard = new VBox(10, accHeader, accHint, accScroll, addAccountButton);
@@ -233,13 +304,14 @@ public final class ServerDashboardView extends BorderPane {
 
     private VBox buildMonitoringPanel() {
         FlowPane metricsGrid = new FlowPane(10, 10,
+                metricCard("Network Mode", modeMetricValue),
                 metricCard("TCP Endpoint", tcpMetricValue),
                 metricCard("UDP Presence", udpMetricValue),
                 metricCard("Uptime", uptimeMetricValue),
                 metricCard("Configured Accounts", accountsMetricValue),
                 metricCard("Active Sessions", sessionsMetricValue),
                 metricCard("Active Transfers", transfersMetricValue));
-        metricsGrid.setPrefWrapLength(520);
+        metricsGrid.setPrefWrapLength(560);
         metricsGrid.setMinHeight(Region.USE_PREF_SIZE);
 
         Label sessionsTitle = new Label("Authenticated Sessions & Presence");
@@ -313,11 +385,10 @@ public final class ServerDashboardView extends BorderPane {
 
     private HBox buildStatusBar() {
         statusDetailLabel.getStyleClass().add("text-secondary");
-        Label mode = new Label("Loopback 127.0.0.1 • Unencrypted Local Demo");
-        mode.getStyleClass().add("text-secondary");
+        statusModeLabel.getStyleClass().add("text-secondary");
         Region spacer = new Region();
         HBox.setHgrow(spacer, Priority.ALWAYS);
-        HBox bar = new HBox(12, statusDetailLabel, spacer, mode);
+        HBox bar = new HBox(12, statusDetailLabel, spacer, statusModeLabel);
         bar.getStyleClass().add("statusbar");
         return bar;
     }
@@ -330,8 +401,8 @@ public final class ServerDashboardView extends BorderPane {
         valueLabel.setMinWidth(Region.USE_PREF_SIZE);
         VBox card = new VBox(4, lbl, valueLabel);
         card.getStyleClass().add("card");
-        card.setMinWidth(156);
-        card.setPrefWidth(168);
+        card.setMinWidth(178);
+        card.setPrefWidth(190);
         return card;
     }
 
@@ -358,6 +429,87 @@ public final class ServerDashboardView extends BorderPane {
             controller.stopServer();
         });
         restartButton.setOnAction(e -> triggerStart(true));
+        copyInfoButton.setOnAction(e -> copyConnectionInfo());
+        refreshInterfacesButton.setOnAction(e -> refreshInterfaces());
+        modeGroup.selectedToggleProperty().addListener((obs, oldVal, newVal) -> onNetworkModeChanged());
+        interfaceCombo.valueProperty().addListener((obs, oldVal, newVal) -> {
+            if (lanModeRadio.isSelected() && oldVal != newVal) {
+                lanAckCheck.setSelected(false);
+                updateStartButtonState();
+            }
+        });
+        insecureDemoCheck.selectedProperty().addListener((obs, oldVal, newVal) -> updateStartButtonState());
+        lanAckCheck.selectedProperty().addListener((obs, oldVal, newVal) -> updateStartButtonState());
+    }
+
+    private void onNetworkModeChanged() {
+        hideError();
+        boolean lan = lanModeRadio.isSelected();
+        lanAckCheck.setSelected(false);
+        bindBox.setVisible(!lan);
+        bindBox.setManaged(!lan);
+        interfaceBox.setVisible(lan);
+        interfaceBox.setManaged(lan);
+        lanAckCheck.setVisible(lan);
+        lanAckCheck.setManaged(lan);
+        warningText.setText(NetworkAddressPolicy.warningFor(lan ? NetworkMode.LAN : NetworkMode.LOCAL));
+        statusModeLabel.setText(lan
+                ? "LAN Mode • Unencrypted Trusted-Network Demo"
+                : "Loopback 127.0.0.1 • Unencrypted Local Demo");
+        if (lan) {
+            refreshInterfaces();
+        }
+        updateStartButtonState();
+    }
+
+    private void refreshInterfaces() {
+        refreshInterfacesButton.setDisable(true);
+        String previouslySelected = interfaceCombo.getValue() != null ? interfaceCombo.getValue().ipv4Address() : null;
+        controller.discoverInterfacesAsync().whenComplete((list, err) -> Platform.runLater(() -> {
+            boolean busyOrRunning = lastSnapshot != null && (lastSnapshot.state() == ServerModels.ServerState.RUNNING
+                    || lastSnapshot.state() == ServerModels.ServerState.STARTING
+                    || lastSnapshot.state() == ServerModels.ServerState.STOPPING);
+            refreshInterfacesButton.setDisable(busyOrRunning || !lanModeRadio.isSelected());
+            if (err != null) {
+                interfaceCombo.getItems().clear();
+                interfaceCombo.setValue(null);
+                showError("Unable to inspect local network interfaces.");
+                updateStartButtonState();
+                return;
+            }
+            interfaceCombo.getItems().setAll(list);
+            if (list.isEmpty()) {
+                interfaceCombo.setValue(null);
+                showError("No active RFC 1918 private IPv4 interfaces were found. Connect to a Wi-Fi or Ethernet network and click Refresh.");
+            } else {
+                // Never auto-select the first discovered address; only restore an explicit prior choice if still active.
+                NetworkInterfaceDiscovery.DiscoveredInterface preserved = null;
+                if (previouslySelected != null) {
+                    for (var item : list) {
+                        if (previouslySelected.equals(item.ipv4Address())) {
+                            preserved = item;
+                            break;
+                        }
+                    }
+                }
+                interfaceCombo.setValue(preserved);
+                if (previouslySelected != null && preserved == null) {
+                    lanAckCheck.setSelected(false);
+                }
+            }
+            updateStartButtonState();
+        }));
+    }
+
+    private void copyConnectionInfo() {
+        ServerModels.ServerSnapshot snap = lastSnapshot;
+        if (snap == null || snap.state() != ServerModels.ServerState.RUNNING) {
+            return;
+        }
+        ClipboardContent content = new ClipboardContent();
+        content.putString(ServerModels.formatConnectionInfo(snap));
+        Clipboard.getSystemClipboard().setContent(content);
+        statusDetailLabel.setText("Copied " + snap.networkMode() + " connection info to clipboard.");
     }
 
     private void triggerStart(boolean restart) {
@@ -371,6 +523,19 @@ public final class ServerDashboardView extends BorderPane {
             showError("TCP and UDP ports must be integers between 0 and 65535.");
             return;
         }
+        NetworkMode mode = lanModeRadio.isSelected() ? NetworkMode.LAN : NetworkMode.LOCAL;
+        String bindAddr;
+        if (mode == NetworkMode.LAN) {
+            NetworkInterfaceDiscovery.DiscoveredInterface chosen = interfaceCombo.getValue();
+            if (chosen == null) {
+                showError("Select an active private IPv4 network interface before starting LAN Mode.");
+                return;
+            }
+            bindAddr = chosen.ipv4Address();
+        } else {
+            bindAddr = ProtocolLimits.BIND_ADDRESS;
+        }
+
         List<ServerDashboardController.AccountInput> inputs = new ArrayList<>();
         for (AccountRowControls row : accountRows) {
             String user = row.usernameField.getText() == null ? "" : row.usernameField.getText().trim();
@@ -380,19 +545,21 @@ public final class ServerDashboardView extends BorderPane {
             }
         }
         boolean ack = insecureDemoCheck.isSelected();
+        boolean lanAck = lanAckCheck.isSelected();
         var future = restart
-                ? controller.restartServer(ack, tcpPort, udpPort, inputs)
-                : controller.startServer(ack, tcpPort, udpPort, inputs);
+                ? controller.restartServer(mode, bindAddr, ack, lanAck, tcpPort, udpPort, inputs)
+                : controller.startServer(mode, bindAddr, ack, lanAck, tcpPort, udpPort, inputs);
         // Note: JavaFX PasswordField stores immutable Strings internally; clearing UI fields avoids keeping text on screen.
         future.whenComplete((snap, err) -> {
             if (err != null) {
                 Throwable cause = err.getCause() != null ? err.getCause() : err;
-                javafx.application.Platform.runLater(() -> showError(cause.getMessage()));
+                Platform.runLater(() -> showError(cause.getMessage()));
             }
         });
     }
 
     private void renderSnapshot(ServerModels.ServerSnapshot snap) {
+        this.lastSnapshot = snap;
         statusBadge.setText(snap.state().name());
         statusBadge.getStyleClass().removeAll("badge-success", "badge-warning", "badge-error", "badge-neutral");
         switch (snap.state()) {
@@ -403,6 +570,7 @@ public final class ServerDashboardView extends BorderPane {
         }
 
         statusDetailLabel.setText(snap.statusMessage());
+        modeMetricValue.setText(snap.networkMode().name());
         tcpMetricValue.setText(snap.bindAddress() + ":" + snap.tcpPort());
         udpMetricValue.setText(snap.bindAddress() + ":" + snap.udpPort());
         accountsMetricValue.setText(String.valueOf(snap.configuredAccountCount()));
@@ -412,12 +580,18 @@ public final class ServerDashboardView extends BorderPane {
 
         boolean busy = snap.state() == ServerModels.ServerState.STARTING || snap.state() == ServerModels.ServerState.STOPPING;
         boolean running = snap.state() == ServerModels.ServerState.RUNNING;
-        startButton.setDisable(busy || running);
+        updateStartButtonState();
         stopButton.setDisable(busy || !running);
         restartButton.setDisable(busy || !running);
+        copyInfoButton.setDisable(!running);
+        localModeRadio.setDisable(busy || running);
+        lanModeRadio.setDisable(busy || running);
+        interfaceCombo.setDisable(busy || running);
+        refreshInterfacesButton.setDisable(busy || running || !lanModeRadio.isSelected());
         tcpPortField.setDisable(busy || running);
         udpPortField.setDisable(busy || running);
         insecureDemoCheck.setDisable(busy || running);
+        lanAckCheck.setDisable(busy || running);
         addAccountButton.setDisable(busy || running);
         for (AccountRowControls row : accountRows) {
             row.usernameField.setDisable(busy || running);
@@ -426,6 +600,25 @@ public final class ServerDashboardView extends BorderPane {
         }
 
         sessionsList.getItems().setAll(snap.sessions());
+    }
+
+    private void updateStartButtonState() {
+        ServerModels.ServerState current = lastSnapshot == null ? ServerModels.ServerState.STOPPED : lastSnapshot.state();
+        boolean busyOrRunning = current == ServerModels.ServerState.STARTING
+                || current == ServerModels.ServerState.STOPPING
+                || current == ServerModels.ServerState.RUNNING;
+        if (busyOrRunning) {
+            startButton.setDisable(true);
+            return;
+        }
+        if (lanModeRadio.isSelected()) {
+            boolean ready = interfaceCombo.getValue() != null
+                    && insecureDemoCheck.isSelected()
+                    && lanAckCheck.isSelected();
+            startButton.setDisable(!ready);
+        } else {
+            startButton.setDisable(false);
+        }
     }
 
     private void showError(String message) {

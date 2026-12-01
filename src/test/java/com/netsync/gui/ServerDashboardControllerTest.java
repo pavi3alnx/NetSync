@@ -1,9 +1,13 @@
 package com.netsync.gui;
 
+import com.netsync.app.NetSyncServerApplication;
+import com.netsync.common.NetworkInterfaceDiscovery;
+import com.netsync.common.NetworkMode;
 import com.netsync.common.ProtocolLimits;
 import org.junit.jupiter.api.Test;
 
 import java.net.DatagramSocket;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.util.List;
@@ -114,6 +118,34 @@ class ServerDashboardControllerTest {
                     List.of(new ServerDashboardController.AccountInput("alice", "pass".toCharArray())))
                     .get(15, TimeUnit.SECONDS);
             assertEquals(ServerModels.ServerState.RUNNING, recovered.state());
+        }
+    }
+
+    @Test
+    void validatesLanInterfaceDiscoveryAndRejectsUnacknowledgedOrUnavailableLanStartup() throws Exception {
+        byte[] mac = new byte[]{0x34, 0x17, (byte) 0xEB, 0x10, 0x20, 0x30};
+        NetworkInterfaceDiscovery synthetic = NetworkInterfaceDiscovery.fromProvider(() -> List.of(
+                new NetworkInterfaceDiscovery.InterfaceSnapshot(
+                        "wlan0", "Wi-Fi", true, false, false, false, mac,
+                        List.of(InetAddress.getByName("192.168.1.77")))));
+
+        try (ServerDashboardController controller = new ServerDashboardController(
+                Runnable::run, NetSyncServerApplication::new, synthetic)) {
+            var discovered = controller.discoverInterfacesAsync().get(5, TimeUnit.SECONDS);
+            assertEquals(1, discovered.size());
+            assertEquals("192.168.1.77", discovered.getFirst().ipv4Address());
+
+            // Missing LAN acknowledgement must fail
+            var unacked = controller.startServer(NetworkMode.LAN, "192.168.1.77", true, false, 0, 0,
+                    List.of(new ServerDashboardController.AccountInput("alice", "pass".toCharArray())));
+            assertThrows(ExecutionException.class, () -> unacked.get(10, TimeUnit.SECONDS));
+            assertEquals(ServerModels.ServerState.FAILED, controller.state());
+
+            // Selected IP no longer assigned to any active interface must fail before socket open
+            var unavailable = controller.startServer(NetworkMode.LAN, "192.168.1.99", true, true, 0, 0,
+                    List.of(new ServerDashboardController.AccountInput("alice", "pass".toCharArray())));
+            assertThrows(ExecutionException.class, () -> unavailable.get(10, TimeUnit.SECONDS));
+            assertEquals(ServerModels.ServerState.FAILED, controller.state());
         }
     }
 }

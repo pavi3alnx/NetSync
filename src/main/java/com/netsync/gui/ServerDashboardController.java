@@ -2,6 +2,8 @@ package com.netsync.gui;
 
 import com.netsync.app.DemoServerConfig;
 import com.netsync.app.NetSyncServerApplication;
+import com.netsync.common.NetworkInterfaceDiscovery;
+import com.netsync.common.NetworkMode;
 import com.netsync.common.PresenceState;
 import com.netsync.common.ProtocolLimits;
 import com.netsync.common.SessionView;
@@ -51,7 +53,9 @@ public final class ServerDashboardController implements AutoCloseable {
 
     private final UiEventDispatcher dispatcher;
     private final BiFunction<DemoServerConfig, CredentialStore, NetSyncServerApplication> appFactory;
+    private final NetworkInterfaceDiscovery interfaceDiscovery;
     private final ExecutorService lifecycleExecutor;
+    private final ExecutorService discoveryExecutor;
     private final Object stateLock = new Object();
     private final ArrayDeque<ServerModels.ActivityLogEntry> activityLog = new ArrayDeque<>(MAX_LOG_ENTRIES);
     private volatile Listener listener;
@@ -59,6 +63,8 @@ public final class ServerDashboardController implements AutoCloseable {
     private ServerModels.ServerState state = ServerModels.ServerState.STOPPED;
     private NetSyncServerApplication activeApplication;
     private Instant startedAt;
+    private NetworkMode lastNetworkMode = NetworkMode.LOCAL;
+    private String lastBindAddress = ProtocolLimits.BIND_ADDRESS;
     private int lastTcpPort = ProtocolLimits.TCP_PORT;
     private int lastUdpPort = ProtocolLimits.UDP_PORT;
     private int lastAccountCount = 0;
@@ -66,14 +72,22 @@ public final class ServerDashboardController implements AutoCloseable {
     private boolean closed;
 
     public ServerDashboardController(Consumer<Runnable> uiExecutor) {
-        this(uiExecutor, NetSyncServerApplication::new);
+        this(uiExecutor, NetSyncServerApplication::new, NetworkInterfaceDiscovery.system());
     }
 
     public ServerDashboardController(
             Consumer<Runnable> uiExecutor,
             BiFunction<DemoServerConfig, CredentialStore, NetSyncServerApplication> appFactory) {
+        this(uiExecutor, appFactory, NetworkInterfaceDiscovery.system());
+    }
+
+    public ServerDashboardController(
+            Consumer<Runnable> uiExecutor,
+            BiFunction<DemoServerConfig, CredentialStore, NetSyncServerApplication> appFactory,
+            NetworkInterfaceDiscovery interfaceDiscovery) {
         this.dispatcher = new UiEventDispatcher(uiExecutor);
         this.appFactory = Objects.requireNonNull(appFactory, "appFactory");
+        this.interfaceDiscovery = Objects.requireNonNull(interfaceDiscovery, "interfaceDiscovery");
         this.lifecycleExecutor = new ThreadPoolExecutor(
                 1, 1, 0L, TimeUnit.MILLISECONDS,
                 new ArrayBlockingQueue<>(8),
@@ -83,6 +97,38 @@ public final class ServerDashboardController implements AutoCloseable {
                     return thread;
                 },
                 new ThreadPoolExecutor.AbortPolicy());
+        this.discoveryExecutor = new ThreadPoolExecutor(
+                1, 1, 0L, TimeUnit.MILLISECONDS,
+                new ArrayBlockingQueue<>(4),
+                task -> {
+                    Thread thread = new Thread(task, "netsync-gui-iface-discovery");
+                    thread.setDaemon(true);
+                    return thread;
+                },
+                new ThreadPoolExecutor.DiscardOldestPolicy());
+    }
+
+    /** Discovers active local private IPv4 interfaces off the JavaFX Application Thread. */
+    public CompletableFuture<List<NetworkInterfaceDiscovery.DiscoveredInterface>> discoverInterfacesAsync() {
+        CompletableFuture<List<NetworkInterfaceDiscovery.DiscoveredInterface>> future = new CompletableFuture<>();
+        synchronized (stateLock) {
+            if (closed) {
+                future.complete(List.of());
+                return future;
+            }
+        }
+        try {
+            discoveryExecutor.execute(() -> {
+                try {
+                    future.complete(interfaceDiscovery.discoverLanInterfaces());
+                } catch (Exception failure) {
+                    future.completeExceptionally(failure);
+                }
+            });
+        } catch (RuntimeException rejected) {
+            future.completeExceptionally(rejected);
+        }
+        return future;
     }
 
     public void setListener(Listener listener) {
@@ -91,17 +137,36 @@ public final class ServerDashboardController implements AutoCloseable {
     }
 
     /**
-     * Validates configuration, provisions disposable PBKDF2 verifiers in memory, and starts the
-     * real {@link NetSyncServerApplication} off the JavaFX thread.
-     * Caller password arrays are cleared regardless of outcome.
+     * Starts the server in Local Mode (default loopback) with backward-compatible arguments.
      */
     public CompletableFuture<ServerModels.ServerSnapshot> startServer(
             boolean insecureDemoAcknowledged,
             int tcpPort,
             int udpPort,
             List<AccountInput> accounts) {
+        return startServer(NetworkMode.LOCAL, ProtocolLimits.BIND_ADDRESS,
+                insecureDemoAcknowledged, false, tcpPort, udpPort, accounts);
+    }
+
+    /**
+     * Validates configuration, provisions disposable PBKDF2 verifiers in memory, and starts the
+     * real {@link NetSyncServerApplication} off the JavaFX thread in either Local or LAN mode.
+     * Caller password arrays are cleared regardless of outcome.
+     */
+    public CompletableFuture<ServerModels.ServerSnapshot> startServer(
+            NetworkMode networkMode,
+            String bindAddress,
+            boolean insecureDemoAcknowledged,
+            boolean lanAcknowledged,
+            int tcpPort,
+            int udpPort,
+            List<AccountInput> accounts) {
         List<AccountInput> ownedAccounts = copyAndClearInputs(accounts);
         CompletableFuture<ServerModels.ServerSnapshot> result = new CompletableFuture<>();
+        NetworkMode effectiveMode = networkMode == null ? NetworkMode.LOCAL : networkMode;
+        String effectiveBind = effectiveMode == NetworkMode.LOCAL
+                ? ProtocolLimits.BIND_ADDRESS
+                : (bindAddress == null ? "" : bindAddress.trim());
 
         synchronized (stateLock) {
             if (closed) {
@@ -117,16 +182,21 @@ public final class ServerDashboardController implements AutoCloseable {
                 return result;
             }
             state = ServerModels.ServerState.STARTING;
+            lastNetworkMode = effectiveMode;
+            lastBindAddress = effectiveBind.isEmpty() ? ProtocolLimits.BIND_ADDRESS : effectiveBind;
             lastTcpPort = tcpPort;
             lastUdpPort = udpPort;
             lastAccountCount = ownedAccounts.size();
-            lastStatusMessage = "Starting server on 127.0.0.1...";
+            lastStatusMessage = "Starting server in " + effectiveMode + " mode on " + lastBindAddress + "...";
         }
-        appendLog("INFO", "Starting server (TCP " + tcpPort + ", UDP " + udpPort + ", " + ownedAccounts.size() + " account(s)).");
+        appendLog("INFO", "Starting server (" + effectiveMode + ", bind " + (effectiveBind.isEmpty() ? "<unset>" : effectiveBind)
+                + ", TCP " + tcpPort + ", UDP " + udpPort + ", " + ownedAccounts.size() + " account(s)).");
         emitSnapshot();
 
         try {
-            lifecycleExecutor.execute(() -> runStart(insecureDemoAcknowledged, tcpPort, udpPort, ownedAccounts, result));
+            lifecycleExecutor.execute(() -> runStart(
+                    effectiveMode, effectiveBind, insecureDemoAcknowledged, lanAcknowledged,
+                    tcpPort, udpPort, ownedAccounts, result));
         } catch (RuntimeException rejected) {
             clearAll(ownedAccounts);
             synchronized (stateLock) {
@@ -140,7 +210,10 @@ public final class ServerDashboardController implements AutoCloseable {
     }
 
     private void runStart(
+            NetworkMode networkMode,
+            String bindAddress,
             boolean insecureDemoAcknowledged,
+            boolean lanAcknowledged,
             int tcpPort,
             int udpPort,
             List<AccountInput> ownedAccounts,
@@ -163,7 +236,12 @@ public final class ServerDashboardController implements AutoCloseable {
                 specs.add(new CredentialStore.DemoAccountSpec(acc.username(), acc.password()));
             }
 
-            DemoServerConfig config = new DemoServerConfig(insecureDemoAcknowledged, tcpPort, usernames, udpPort);
+            DemoServerConfig config = new DemoServerConfig(
+                    insecureDemoAcknowledged, tcpPort, usernames, udpPort,
+                    networkMode, bindAddress, lanAcknowledged);
+            if (networkMode == NetworkMode.LAN) {
+                interfaceDiscovery.requireActiveLocalIpv4(config.networkConfig().inetAddress());
+            }
             CredentialStore credentials = new CredentialStore(specs);
             created = appFactory.apply(config, credentials);
             created.start();
@@ -174,11 +252,14 @@ public final class ServerDashboardController implements AutoCloseable {
                 if (!shouldAbort) {
                     activeApplication = created;
                     startedAt = Instant.now();
+                    lastNetworkMode = created.networkMode();
+                    lastBindAddress = created.bindAddress();
                     lastTcpPort = created.port();
                     lastUdpPort = created.udpPort();
                     lastAccountCount = created.configuredAccountCount();
                     state = ServerModels.ServerState.RUNNING;
-                    lastStatusMessage = "Listening on 127.0.0.1 TCP " + lastTcpPort + ", UDP " + lastUdpPort + ".";
+                    lastStatusMessage = "Listening (" + lastNetworkMode + ") on " + lastBindAddress
+                            + " TCP " + lastTcpPort + ", UDP " + lastUdpPort + ".";
                 }
             }
             if (shouldAbort) {
@@ -186,7 +267,8 @@ public final class ServerDashboardController implements AutoCloseable {
                 result.complete(snapshot());
                 return;
             }
-            appendLog("INFO", "Server running on 127.0.0.1 TCP " + created.port() + ", UDP " + created.udpPort() + ".");
+            appendLog("INFO", "Server running (" + created.networkMode() + ") on " + created.bindAddress()
+                    + " TCP " + created.port() + ", UDP " + created.udpPort() + ".");
             ServerModels.ServerSnapshot snap = snapshot();
             emitSnapshot(snap);
             result.complete(snap);
@@ -197,7 +279,7 @@ public final class ServerDashboardController implements AutoCloseable {
                 } catch (RuntimeException ignored) {
                 }
             }
-            String safeMessage = sanitizeStartupError(failure);
+            String safeMessage = sanitizeStartupError(failure, bindAddress);
             synchronized (stateLock) {
                 if (!closed) {
                     state = ServerModels.ServerState.FAILED;
@@ -271,15 +353,29 @@ public final class ServerDashboardController implements AutoCloseable {
         return result;
     }
 
-    /** Performs a safe sequential stop followed by start on the configured ports. */
+    /** Performs a safe sequential stop followed by start on the configured Local Mode ports. */
     public CompletableFuture<ServerModels.ServerSnapshot> restartServer(
             boolean insecureDemoAcknowledged,
             int tcpPort,
             int udpPort,
             List<AccountInput> accounts) {
+        return restartServer(NetworkMode.LOCAL, ProtocolLimits.BIND_ADDRESS,
+                insecureDemoAcknowledged, false, tcpPort, udpPort, accounts);
+    }
+
+    /** Performs a safe sequential stop followed by start on the configured network mode, address, and ports. */
+    public CompletableFuture<ServerModels.ServerSnapshot> restartServer(
+            NetworkMode networkMode,
+            String bindAddress,
+            boolean insecureDemoAcknowledged,
+            boolean lanAcknowledged,
+            int tcpPort,
+            int udpPort,
+            List<AccountInput> accounts) {
         List<AccountInput> owned = copyAndClearInputs(accounts);
         return stopServer().handle((snap, err) -> null).thenCompose(ignored ->
-                startServer(insecureDemoAcknowledged, tcpPort, udpPort, owned));
+                startServer(networkMode, bindAddress, insecureDemoAcknowledged, lanAcknowledged,
+                        tcpPort, udpPort, owned));
     }
 
     /** Captures a thread-safe read-only monitoring snapshot without touching Selector-owned mutable internals. */
@@ -305,7 +401,8 @@ public final class ServerDashboardController implements AutoCloseable {
                     long uptime = startedAt == null ? 0L : Math.max(0L, Duration.between(startedAt, Instant.now()).toSeconds());
                     return new ServerModels.ServerSnapshot(
                             ServerModels.ServerState.RUNNING,
-                            ProtocolLimits.BIND_ADDRESS,
+                            app.networkMode(),
+                            app.bindAddress(),
                             app.port(),
                             app.udpPort(),
                             app.configuredAccountCount(),
@@ -317,7 +414,8 @@ public final class ServerDashboardController implements AutoCloseable {
             }
             return new ServerModels.ServerSnapshot(
                     state,
-                    ProtocolLimits.BIND_ADDRESS,
+                    lastNetworkMode,
+                    lastBindAddress,
                     lastTcpPort,
                     lastUdpPort,
                     lastAccountCount,
@@ -392,15 +490,16 @@ public final class ServerDashboardController implements AutoCloseable {
         }
     }
 
-    private static String sanitizeStartupError(Exception failure) {
+    private static String sanitizeStartupError(Exception failure, String bindAddress) {
         if (failure instanceof IllegalArgumentException) {
             return failure.getMessage() != null ? failure.getMessage() : "Invalid server configuration.";
         }
         String className = failure.getClass().getSimpleName();
         if (className.contains("BindException")) {
-            return "Port bind failed: TCP or UDP port is already in use on 127.0.0.1.";
+            String target = (bindAddress == null || bindAddress.isBlank()) ? ProtocolLimits.BIND_ADDRESS : bindAddress;
+            return "Port bind failed: TCP or UDP port is already in use on " + target + ".";
         }
-        return "Server startup failed (" + className + "). Verify ports, storage permissions, and configuration.";
+        return "Server startup failed (" + className + "). Verify ports, interface availability, storage permissions, and configuration.";
     }
 
     @Override
@@ -423,8 +522,10 @@ public final class ServerDashboardController implements AutoCloseable {
             } catch (RuntimeException ignored) {
             }
         }
+        discoveryExecutor.shutdownNow();
         lifecycleExecutor.shutdownNow();
         try {
+            discoveryExecutor.awaitTermination(1, TimeUnit.SECONDS);
             lifecycleExecutor.awaitTermination(2, TimeUnit.SECONDS);
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
