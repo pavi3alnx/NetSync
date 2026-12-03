@@ -852,7 +852,10 @@ class FileTransferClientServiceTest {
         // Break sink, then accept
         failSink.set(true);
         assertDoesNotThrow(() -> service.acceptOffer(transferId));
-        await(() -> !service.isTransferActive());
+        // FAILED makes the receiver inactive before the completion callback clears
+        // the service's receiver reference. Wait for that cleanup, not just the
+        // receiver's terminal state, before inspecting the service state.
+        await(() -> service.receiverState().isEmpty());
 
         // Service state must be cleaned up
         assertFalse(service.isTransferActive());
