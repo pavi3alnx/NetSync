@@ -1,17 +1,33 @@
 package com.netsync.app;
 
+import com.netsync.common.NetworkMode;
 import com.netsync.common.ProtocolLimits;
+import com.netsync.common.ServerNetworkConfig;
 import java.util.*;
 
-/** Explicit, loopback-only disposable authentication demo; never contains passwords. */
-public record DemoServerConfig(boolean insecureDemo, int port, List<String> users, int udpPort) {
+/** Explicit disposable authentication demo configuration (Local or LAN mode); never contains passwords. */
+public record DemoServerConfig(
+        boolean insecureDemo,
+        int port,
+        List<String> users,
+        int udpPort,
+        NetworkMode networkMode,
+        String bindAddress,
+        boolean lanAcknowledged
+) {
     public DemoServerConfig(boolean insecureDemo, int port, List<String> users) {
-        this(insecureDemo, port, users, ProtocolLimits.UDP_PORT);
+        this(insecureDemo, port, users, ProtocolLimits.UDP_PORT, NetworkMode.LOCAL, ProtocolLimits.BIND_ADDRESS, false);
     }
+
+    public DemoServerConfig(boolean insecureDemo, int port, List<String> users, int udpPort) {
+        this(insecureDemo, port, users, udpPort, NetworkMode.LOCAL, ProtocolLimits.BIND_ADDRESS, false);
+    }
+
     public DemoServerConfig {
-        if (!insecureDemo) throw new IllegalArgumentException("Explicit --insecure-demo enablement is required");
-        if (port < 0 || port > 65535) throw new IllegalArgumentException("Port must be from 0 to 65535");
-        if (udpPort < 0 || udpPort > 65535) throw new IllegalArgumentException("UDP port must be from 0 to 65535");
+        Objects.requireNonNull(networkMode, "Network mode is required");
+        ServerNetworkConfig validated = new ServerNetworkConfig(
+                networkMode, bindAddress, port, udpPort, insecureDemo, lanAcknowledged);
+        bindAddress = validated.bindAddress();
         if (users == null || users.isEmpty() || users.size() > ProtocolLimits.MAX_CONNECTIONS)
             throw new IllegalArgumentException("Provide between 1 and 100 disposable demo usernames");
         Set<String> unique = new HashSet<>();
@@ -22,19 +38,31 @@ public record DemoServerConfig(boolean insecureDemo, int port, List<String> user
         users = List.copyOf(users);
     }
 
+    public ServerNetworkConfig networkConfig() {
+        return new ServerNetworkConfig(networkMode, bindAddress, port, udpPort, insecureDemo, lanAcknowledged);
+    }
+
     public static DemoServerConfig parse(String[] args) {
         Objects.requireNonNull(args);
         boolean demo = false;
+        boolean lan = false;
+        String bindAddress = null;
         int port = ProtocolLimits.TCP_PORT;
         int udpPort = ProtocolLimits.UDP_PORT;
         List<String> users = List.of();
         Set<String> options = new HashSet<>();
         for (int i = 0; i < args.length; i++) {
             String option = args[i];
-            if (!Set.of("--insecure-demo", "--port", "--udp-port", "--users").contains(option) || !options.add(option))
+            if (!Set.of("--insecure-demo", "--lan", "--bind", "--port", "--udp-port", "--users").contains(option)
+                    || !options.add(option))
                 throw new IllegalArgumentException("Unknown or repeated option");
             switch (option) {
                 case "--insecure-demo" -> demo = true;
+                case "--lan" -> lan = true;
+                case "--bind" -> {
+                    if (++i == args.length) throw new IllegalArgumentException("Missing bind address");
+                    bindAddress = args[i];
+                }
                 case "--port" -> {
                     if (++i == args.length) throw new IllegalArgumentException("Missing port");
                     try { port = Integer.parseInt(args[i]); }
@@ -52,6 +80,10 @@ public record DemoServerConfig(boolean insecureDemo, int port, List<String> user
                 default -> throw new AssertionError();
             }
         }
-        return new DemoServerConfig(demo, port, users, udpPort);
+        NetworkMode mode = lan ? NetworkMode.LAN : NetworkMode.LOCAL;
+        String effectiveBind = (mode == NetworkMode.LOCAL && bindAddress == null)
+                ? ProtocolLimits.BIND_ADDRESS
+                : bindAddress;
+        return new DemoServerConfig(demo, port, users, udpPort, mode, effectiveBind, lan);
     }
 }

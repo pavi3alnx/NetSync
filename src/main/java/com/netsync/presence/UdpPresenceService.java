@@ -1,7 +1,10 @@
 package com.netsync.presence;
 
 import com.netsync.common.HeartbeatCodec;
+import com.netsync.common.NetworkAddressPolicy;
+import com.netsync.common.NetworkMode;
 import com.netsync.common.ProtocolLimits;
+import com.netsync.common.ServerNetworkConfig;
 
 import java.io.IOException;
 import java.net.InetAddress;
@@ -11,6 +14,7 @@ import java.net.StandardSocketOptions;
 import java.nio.ByteBuffer;
 import java.nio.channels.ClosedChannelException;
 import java.nio.channels.DatagramChannel;
+import java.time.Duration;
 import java.util.Objects;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -20,6 +24,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 public final class UdpPresenceService {
+    private static final System.Logger LOG = System.getLogger(UdpPresenceService.class.getName());
     private static final InetSocketAddress DEFAULT_BIND_ADDRESS =
             new InetSocketAddress("127.0.0.1", ProtocolLimits.UDP_PORT);
 
@@ -28,6 +33,7 @@ public final class UdpPresenceService {
     private final HeartbeatCodec heartbeatCodec;
     private final ThreadFactory threadFactory;
     private final Runnable afterExpiryCheck;
+    private final Duration checkInterval;
 
     private final Object lifecycleLock = new Object();
     private volatile DatagramChannel channel;
@@ -45,21 +51,41 @@ public final class UdpPresenceService {
     }
 
     public UdpPresenceService(InetSocketAddress bindAddress, HeartbeatTracker tracker, Runnable afterExpiryCheck) {
-        this.bindAddress = Objects.requireNonNull(bindAddress);
-        this.tracker = Objects.requireNonNull(tracker);
-        this.heartbeatCodec = new HeartbeatCodec();
-        this.threadFactory = daemonThreadFactory("netsync-udp-presence-");
-        this.afterExpiryCheck = Objects.requireNonNull(afterExpiryCheck);
-        InetAddress address = bindAddress.getAddress();
-        if (bindAddress.isUnresolved()
-                || address == null
-                || !address.isLoopbackAddress()) {
-            throw new IllegalArgumentException("UDP presence binding must use an approved loopback address");
-        }
+        this(bindAddress, NetworkMode.LOCAL, tracker, afterExpiryCheck,
+                Duration.ofSeconds(ProtocolLimits.PRESENCE_CHECK_SECONDS));
     }
 
     public UdpPresenceService(HeartbeatTracker tracker, InetSocketAddress bindAddress) {
         this(bindAddress, tracker);
+    }
+
+    /** Explicit validated Local or LAN server binding. */
+    public UdpPresenceService(ServerNetworkConfig networkConfig, HeartbeatTracker tracker, Runnable afterExpiryCheck) {
+        this(Objects.requireNonNull(networkConfig, "networkConfig").udpSocketAddress(),
+                networkConfig.mode(), tracker, afterExpiryCheck,
+                Duration.ofSeconds(ProtocolLimits.PRESENCE_CHECK_SECONDS));
+        if (networkConfig.mode() == NetworkMode.LAN && (!networkConfig.lanAcknowledged() || !networkConfig.insecureDemoAcknowledged())) {
+            throw new IllegalArgumentException("UDP LAN binding requires explicit unencrypted LAN acknowledgement");
+        }
+    }
+
+    UdpPresenceService(InetSocketAddress bindAddress, NetworkMode mode, HeartbeatTracker tracker,
+                       Runnable afterExpiryCheck, Duration checkInterval) {
+        this.bindAddress = Objects.requireNonNull(bindAddress);
+        Objects.requireNonNull(mode, "mode");
+        this.tracker = Objects.requireNonNull(tracker);
+        this.heartbeatCodec = new HeartbeatCodec();
+        this.threadFactory = daemonThreadFactory("netsync-udp-presence-");
+        this.afterExpiryCheck = Objects.requireNonNull(afterExpiryCheck);
+        this.checkInterval = Objects.requireNonNull(checkInterval);
+        if (checkInterval.isZero() || checkInterval.isNegative()) {
+            throw new IllegalArgumentException("Presence check interval must be positive");
+        }
+        InetAddress address = bindAddress.getAddress();
+        if (bindAddress.isUnresolved() || address == null) {
+            throw new IllegalArgumentException("UDP presence binding must use a resolved address");
+        }
+        NetworkAddressPolicy.validateAddressForMode(mode, address, "UDP presence binding");
     }
 
     /** Reserve UDP before TCP starts accepting; no receiver/scheduler runs until start(). */
@@ -89,17 +115,29 @@ public final class UdpPresenceService {
             bind();
             running = true;
             try {
+                long intervalMillis = Math.max(1L, checkInterval.toMillis());
                 expiryExecutor = Executors.newSingleThreadScheduledExecutor(threadFactory);
                 expiryExecutor.scheduleAtFixedRate(
                         () -> {
                             if (running) {
-                                try { tracker.checkTimeouts(); }
-                                finally { afterExpiryCheck.run(); }
+                                try {
+                                    tracker.checkTimeouts();
+                                } catch (RuntimeException failure) {
+                                    LOG.log(System.Logger.Level.WARNING,
+                                            "Presence timeout check failed (" + failure.getClass().getName() + ")");
+                                } finally {
+                                    try {
+                                        afterExpiryCheck.run();
+                                    } catch (RuntimeException failure) {
+                                        LOG.log(System.Logger.Level.WARNING,
+                                                "Presence post-check callback failed (" + failure.getClass().getName() + ")");
+                                    }
+                                }
                             }
                         },
-                        ProtocolLimits.PRESENCE_CHECK_SECONDS,
-                        ProtocolLimits.PRESENCE_CHECK_SECONDS,
-                        TimeUnit.SECONDS);
+                        intervalMillis,
+                        intervalMillis,
+                        TimeUnit.MILLISECONDS);
 
                 Thread startedReceiveThread = new Thread(
                         this::receiveLoop,

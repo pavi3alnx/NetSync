@@ -93,10 +93,20 @@ public final class ClientPresenceAdapter implements AutoCloseable {
         if (current == null) return;
         if (authentication.isLoggingOut()) { if (sender != null) sender.stop(); return; }
         final var captured = current;
+        TcpClient.ConnectedEndpoint endpoint = client.endpointForGeneration(current.session().connectionId()).orElse(null);
+        if (endpoint == null) {
+            if (sender != null) sender.stop();
+            return;
+        }
+        int targetUdpPort = endpoint.explicitUdpPort() ? endpoint.udpPort() : udpPort;
         try {
-            if (sender == null) sender = new HeartbeatSender(new InetSocketAddress(ProtocolLimits.BIND_ADDRESS, udpPort),
+            if (sender == null) sender = new HeartbeatSender(
+                    new InetSocketAddress(endpoint.peerAddress(), targetUdpPort),
+                    endpoint.policy(),
                     current.session().clientId(), current.presenceToken(),
-                    () -> !closed.get() && authentication.isCurrent(captured) && !authentication.isLoggingOut());
+                    () -> !closed.get() && authentication.isCurrent(captured)
+                            && !authentication.isLoggingOut()
+                            && client.endpointForGeneration(captured.session().connectionId()).isPresent());
             if (!closed.get() && authentication.isCurrent(captured) && !authentication.isLoggingOut()) sender.start();
         } catch (Exception failure) {
             if (output != null) output.offerImportant("Presence heartbeat could not start; reconnect to retry.", current.session().connectionId());

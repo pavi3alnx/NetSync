@@ -407,4 +407,26 @@ class NetSyncServerApplicationTest {
             assertEquals(query.messageId(), snapshot.replyTo());
         }
     }
+
+    @Test void unavailableLanBindAddressIsRejectedBeforeOpeningSockets() {
+        DemoServerConfig lanConfig = new DemoServerConfig(
+                true, 0, List.of("alice"), 0, NetworkMode.LAN, "192.168.1.100", true);
+        AtomicInteger factoryCalls = new AtomicInteger();
+        try (var app = new NetSyncServerApplication(
+                lanConfig,
+                accounts(),
+                (netCfg, handlers, chunks) -> {
+                    factoryCalls.incrementAndGet();
+                    return new NioServer(netCfg, handlers, chunks);
+                },
+                TransferWorkerPool::new,
+                System::nanoTime,
+                com.netsync.transfer.SafeFileStorage::new,
+                System::currentTimeMillis,
+                NetworkInterfaceDiscovery.fromProvider(List::of))) {
+            assertThrows(IllegalArgumentException.class, app::start);
+            assertEquals(0, factoryCalls.get());
+            assertFalse(app.isRunning());
+        }
+    }
 }

@@ -179,9 +179,18 @@ public final class ClientAuthenticationAdapter implements AutoCloseable {
         Pending operation;
         synchronized (client) {
             requireReady();
-            if (!client.isLoopbackConnection()) throw new CommandRegistry.InputException("Demo login requires a loopback TCP connection.");
+            TcpClient.ConnectedEndpoint endpoint = client.connectedEndpoint()
+                    .orElseThrow(() -> new CommandRegistry.InputException("Connect before authenticating."));
+            try {
+                endpoint.policy().validateConnectedAddress(endpoint.peerAddress());
+            } catch (IllegalArgumentException rejected) {
+                throw new CommandRegistry.InputException(
+                        endpoint.policy().mode() == NetworkMode.LOCAL
+                                ? "Demo login requires a loopback TCP connection (or explicit LAN opt-in)."
+                                : "LAN login requires explicit unencrypted LAN acknowledgement and a private IPv4 server.");
+            }
             if (client.session().isPresent()) throw new CommandRegistry.InputException("Already authenticated; log out first.");
-            operation = new Pending(client.connectionId().orElseThrow(), MessageType.LOGIN_REQUEST, username, nanoTime.getAsLong());
+            operation = new Pending(endpoint.connectionId(), MessageType.LOGIN_REQUEST, username, nanoTime.getAsLong());
             pending = operation;
         }
         char[] password = null;

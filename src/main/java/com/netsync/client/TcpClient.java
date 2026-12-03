@@ -2,6 +2,7 @@ package com.netsync.client;
 
 import com.netsync.common.*;
 import java.io.*;
+import java.net.Inet4Address;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
@@ -18,6 +19,22 @@ public final class TcpClient implements ClientOutbound, AutoCloseable {
     public enum State { DISCONNECTED, CONNECTING, CONNECTED, CLOSED }
     public enum Failure { NONE, CONNECT_FAILED, REMOTE_CLOSED, IO_ERROR, INVALID_FRAME,
         DISPATCH_FULL, NO_BINARY_HANDLER, FRAME_TIMEOUT }
+
+    /** Immutable connected endpoint snapshot bound to a single connection generation. */
+    public record ConnectedEndpoint(
+            UUID connectionId,
+            Inet4Address peerAddress,
+            int tcpPort,
+            int udpPort,
+            boolean explicitUdpPort,
+            ClientConnectionPolicy policy
+    ) {
+        public ConnectedEndpoint {
+            Objects.requireNonNull(connectionId);
+            Objects.requireNonNull(peerAddress);
+            Objects.requireNonNull(policy);
+        }
+    }
     private final FrameCodec codec = new FrameCodec(new MessageCodec());
     private final ClientDispatcher dispatcher = new ClientDispatcher();
     private final ThreadPoolExecutor dispatch;
@@ -67,14 +84,50 @@ public final class TcpClient implements ClientOutbound, AutoCloseable {
         disconnectListeners.add(listener);
         return () -> { synchronized (TcpClient.this) { disconnectListeners.remove(listener); } };
     }
-    /** Authentication is restricted to the documented unencrypted loopback demo. */
+    /** True when the active connection peer is a loopback address. */
     public synchronized boolean isLoopbackConnection() {
-        return isConnected() && current.socket.getInetAddress().isLoopbackAddress();
+        return isConnected() && current != null && current.endpoint != null
+                && current.endpoint.peerAddress().isLoopbackAddress();
     }
-    public void connect() throws IOException { connect(ProtocolLimits.BIND_ADDRESS, ProtocolLimits.TCP_PORT); }
+
+    /** Returns the immutable endpoint snapshot bound to the active connection generation, if connected. */
+    public synchronized Optional<ConnectedEndpoint> connectedEndpoint() {
+        return isConnected() && current != null ? Optional.ofNullable(current.endpoint) : Optional.empty();
+    }
+
+    /** Returns the immutable endpoint snapshot only if {@code connectionId} is still the active generation. */
+    public synchronized Optional<ConnectedEndpoint> endpointForGeneration(UUID connectionId) {
+        if (connectionId == null || !isGenerationActive(connectionId) || current == null) {
+            return Optional.empty();
+        }
+        return Optional.ofNullable(current.endpoint);
+    }
+
+    public void connect() throws IOException {
+        connect(ProtocolLimits.BIND_ADDRESS, ProtocolLimits.TCP_PORT,
+                ProtocolLimits.UDP_PORT, false, ClientConnectionPolicy.local());
+    }
+
     public void connect(String host, int port) throws IOException {
+        connect(host, port, ProtocolLimits.UDP_PORT, false, ClientConnectionPolicy.local());
+    }
+
+    public void connect(String host, int port, ClientConnectionPolicy policy) throws IOException {
+        connect(host, port, ProtocolLimits.UDP_PORT, false, policy);
+    }
+
+    public void connect(String host, int tcpPort, int udpPort, ClientConnectionPolicy policy) throws IOException {
+        connect(host, tcpPort, udpPort, true, policy);
+    }
+
+    private void connect(String host, int tcpPort, int udpPort, boolean explicitUdpPort,
+                         ClientConnectionPolicy policy) throws IOException {
         Objects.requireNonNull(host);
-        if (host.isBlank() || port < 1 || port > 65535) throw new IllegalArgumentException("Invalid server address");
+        Objects.requireNonNull(policy);
+        if (host.isBlank() || tcpPort < 1 || tcpPort > 65535 || udpPort < 1 || udpPort > 65535) {
+            throw new IllegalArgumentException("Invalid server address");
+        }
+        Inet4Address resolvedPeer = policy.resolveAndValidate(host);
         Link link;
         synchronized (this) {
             if (state != State.DISCONNECTED) throw new IllegalStateException("Client is " + state);
@@ -86,11 +139,13 @@ public final class TcpClient implements ClientOutbound, AutoCloseable {
             link = new Link(); current = link; state = State.CONNECTING; failure = Failure.NONE;
         }
         try {
-            link.socket.connect(new InetSocketAddress(host, port), 5000);
+            link.socket.connect(new InetSocketAddress(resolvedPeer, tcpPort), 5000);
             link.socket.setTcpNoDelay(true);
             link.socket.setSoTimeout(1000);
+            Inet4Address actualPeer = policy.validateConnectedAddress(link.socket.getInetAddress());
             synchronized (this) {
                 if (current != link || state != State.CONNECTING) throw new IOException("Connection attempt cancelled");
+                link.endpoint = new ConnectedEndpoint(link.id, actualPeer, tcpPort, udpPort, explicitUdpPort, policy);
                 state = State.CONNECTED;
                 link.reader = thread("netsync-client-read", () -> read(link));
                 link.writer = thread("netsync-client-write", () -> write(link));
@@ -190,7 +245,7 @@ public final class TcpClient implements ClientOutbound, AutoCloseable {
                 || (reason == Failure.NO_BINARY_HANDLER && !link.cancelled))) {
             state = State.DISCONNECTED; failure = reason;
         }
-        session = null; link.output.clear(); link.bytes = 0;
+        session = null; link.endpoint = null; link.output.clear(); link.bytes = 0;
         // Complete inbound frames preceding orderly EOF remain observable. Explicit
         // disconnect/reconnect, protocol failures and overload cancel pending callbacks.
         if (reason == Failure.REMOTE_CLOSED) {
@@ -243,6 +298,7 @@ public final class TcpClient implements ClientOutbound, AutoCloseable {
         final UUID id = UUID.randomUUID();
         final Socket socket = new Socket();
         final ArrayDeque<ByteBuffer> output = new ArrayDeque<>();
+        ConnectedEndpoint endpoint;
         int bytes;
         boolean cancelled;
         boolean remoteEof;

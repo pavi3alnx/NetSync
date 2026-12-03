@@ -1,5 +1,6 @@
 package com.netsync.presence;
 
+import com.netsync.common.ClientConnectionPolicy;
 import com.netsync.common.Heartbeat;
 import com.netsync.common.HeartbeatCodec;
 import com.netsync.common.ProtocolLimits;
@@ -19,7 +20,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 
-/** Sends loopback UDP heartbeats for an authenticated session supplied by the caller. */
+/** Sends authenticated UDP heartbeats to a policy-validated Local or LAN server endpoint. */
 public final class HeartbeatSender implements AutoCloseable {
     private static final System.Logger LOG = System.getLogger(HeartbeatSender.class.getName());
 
@@ -38,12 +39,19 @@ public final class HeartbeatSender implements AutoCloseable {
     private final BooleanSupplier credentialsCurrent;
 
     public HeartbeatSender(InetSocketAddress serverAddress, UUID clientId, String presenceToken) {
-        this(serverAddress, clientId, presenceToken,
+        this(serverAddress, ClientConnectionPolicy.local(), clientId, presenceToken,
                 Duration.ofSeconds(ProtocolLimits.HEARTBEAT_INTERVAL_SECONDS), () -> true);
     }
 
     public HeartbeatSender(InetSocketAddress address, UUID clientId, String token, BooleanSupplier credentialsCurrent) {
-        this(address, clientId, token, Duration.ofSeconds(ProtocolLimits.HEARTBEAT_INTERVAL_SECONDS), credentialsCurrent);
+        this(address, ClientConnectionPolicy.local(), clientId, token,
+                Duration.ofSeconds(ProtocolLimits.HEARTBEAT_INTERVAL_SECONDS), credentialsCurrent);
+    }
+
+    public HeartbeatSender(InetSocketAddress serverAddress, ClientConnectionPolicy policy,
+                           UUID clientId, String presenceToken, BooleanSupplier credentialsCurrent) {
+        this(serverAddress, policy, clientId, presenceToken,
+                Duration.ofSeconds(ProtocolLimits.HEARTBEAT_INTERVAL_SECONDS), credentialsCurrent);
     }
 
     HeartbeatSender(
@@ -51,12 +59,13 @@ public final class HeartbeatSender implements AutoCloseable {
             UUID clientId,
             String presenceToken,
             Duration interval) {
-        this(serverAddress, clientId, presenceToken, interval, () -> true);
+        this(serverAddress, ClientConnectionPolicy.local(), clientId, presenceToken, interval, () -> true);
     }
 
-    private HeartbeatSender(InetSocketAddress serverAddress, UUID clientId, String presenceToken,
-                            Duration interval, BooleanSupplier credentialsCurrent) {
-        this.serverAddress = requireLoopback(serverAddress);
+    HeartbeatSender(InetSocketAddress serverAddress, ClientConnectionPolicy policy,
+                    UUID clientId, String presenceToken,
+                    Duration interval, BooleanSupplier credentialsCurrent) {
+        this.serverAddress = validateDestination(serverAddress, Objects.requireNonNull(policy, "policy"));
         this.clientId = Objects.requireNonNull(clientId);
         this.presenceToken = Objects.requireNonNull(presenceToken);
         this.intervalNanos = Objects.requireNonNull(interval).toNanos();
@@ -184,13 +193,13 @@ public final class HeartbeatSender implements AutoCloseable {
         }
     }
 
-    private static InetSocketAddress requireLoopback(InetSocketAddress address) {
-        Objects.requireNonNull(address);
+    private static InetSocketAddress validateDestination(InetSocketAddress address, ClientConnectionPolicy policy) {
+        Objects.requireNonNull(address, "Heartbeat destination address is required");
         InetAddress ip = address.getAddress();
-        if (address.isUnresolved() || ip == null || !ip.isLoopbackAddress()
-                || address.getPort() < 1 || address.getPort() > 65535) {
-            throw new IllegalArgumentException("Heartbeat destination must be a resolved loopback address and valid port");
+        if (address.isUnresolved() || ip == null || address.getPort() < 1 || address.getPort() > 65535) {
+            throw new IllegalArgumentException("Heartbeat destination must be a resolved address and valid port");
         }
+        policy.validateConnectedAddress(ip);
         return address;
     }
 

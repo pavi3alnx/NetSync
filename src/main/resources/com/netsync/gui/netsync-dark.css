@@ -184,6 +184,46 @@
     -fx-effect: dropshadow(gaussian, rgba(37, 99, 235, 0.35), 6, 0, 0, 0);
 }
 
+.combo-box {
+    -fx-background-color: #1E293B;
+    -fx-border-color: #334155;
+    -fx-border-radius: 6;
+    -fx-background-radius: 6;
+}
+
+.combo-box .list-cell {
+    -fx-background-color: #1E293B;
+    -fx-text-fill: #F8FAFC;
+    -fx-padding: 6 10 6 10;
+}
+
+.combo-box-popup .list-view {
+    -fx-background-color: #1E293B;
+    -fx-border-color: #334155;
+}
+
+.combo-box-popup .list-cell:hover {
+    -fx-background-color: #283548;
+}
+
+.radio-button {
+    -fx-text-fill: #E2E8F0;
+}
+
+.radio-button .radio {
+    -fx-background-color: #1E293B;
+    -fx-border-color: #475569;
+    -fx-border-radius: 10;
+}
+
+.radio-button:selected .radio {
+    -fx-border-color: #2563EB;
+}
+
+.radio-button:selected .dot {
+    -fx-background-color: #2563EB;
+}
+
 .check-box {
     -fx-text-fill: #E2E8F0;
 }

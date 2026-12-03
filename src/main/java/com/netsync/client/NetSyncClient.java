@@ -46,7 +46,7 @@ public final class NetSyncClient implements AutoCloseable {
             commands.descriptions().forEach(d -> print(d.usage() + " - " + d.summary()));
         });
         commands.register("/quit", "/quit", "Exit", args -> { noArguments(args); close(); });
-        commands.register("/connect", "/connect [host [tcp-port [udp-port]]]", "Connect (default 127.0.0.1 TCP 5050 UDP 5051)", args -> {
+        commands.register("/connect", "/connect [host [tcp-port [udp-port]]]", "Connect to Local Mode server (default 127.0.0.1 TCP 5050 UDP 5051)", args -> {
             if (args.size() > 3) throw new CommandRegistry.InputException("Usage: /connect [host [tcp-port [udp-port]]]");
             int port = ProtocolLimits.TCP_PORT;
             int presencePort = defaultUdpPort;
@@ -62,8 +62,45 @@ public final class NetSyncClient implements AutoCloseable {
             if (transport.state() != TcpClient.State.DISCONNECTED)
                 throw new CommandRegistry.InputException("Disconnect before connecting again");
             configurePresencePort(presencePort);
-            transport.connect(args.isEmpty() ? ProtocolLimits.BIND_ADDRESS : args.getFirst(), port);
-            print("Connected.");
+            String host = args.isEmpty() ? ProtocolLimits.BIND_ADDRESS : args.getFirst();
+            try {
+                transport.connect(host, port, presencePort, ClientConnectionPolicy.local());
+            } catch (IllegalArgumentException policyError) {
+                throw new CommandRegistry.InputException(policyError.getMessage()
+                        + " Use /connect-lan <ipv4> [tcp-port [udp-port]] --ack-unencrypted for LAN servers.");
+            }
+            print("Connected (Local Mode).");
+        });
+        commands.register("/connect-lan", "/connect-lan <ipv4> [tcp-port [udp-port]] --ack-unencrypted",
+                "Connect to an unencrypted private IPv4 LAN server", args -> {
+            if (args.size() < 2 || args.size() > 4 || !"--ack-unencrypted".equals(args.getLast())) {
+                throw new CommandRegistry.InputException(
+                        "Usage: /connect-lan <ipv4> [tcp-port [udp-port]] --ack-unencrypted");
+            }
+            String host = args.get(0);
+            int port = ProtocolLimits.TCP_PORT;
+            int presencePort = defaultUdpPort;
+            if (args.size() >= 3) {
+                try { port = Integer.parseInt(args.get(1)); }
+                catch (NumberFormatException e) { throw new CommandRegistry.InputException("Port must be an integer from 1 to 65535"); }
+            }
+            if (args.size() == 4) {
+                try { presencePort = Integer.parseInt(args.get(2)); }
+                catch (NumberFormatException e) { throw new CommandRegistry.InputException("UDP port must be from 1 to 65535"); }
+            }
+            if (port < 1 || port > 65535 || presencePort < 1 || presencePort > 65535) {
+                throw new CommandRegistry.InputException("TCP and UDP ports must be from 1 to 65535");
+            }
+            if (transport.state() != TcpClient.State.DISCONNECTED)
+                throw new CommandRegistry.InputException("Disconnect before connecting again");
+            print(NetworkAddressPolicy.LAN_WARNING);
+            configurePresencePort(presencePort);
+            try {
+                transport.connect(host, port, presencePort, ClientConnectionPolicy.lan(true));
+            } catch (IllegalArgumentException policyError) {
+                throw new CommandRegistry.InputException(policyError.getMessage());
+            }
+            print("Connected (LAN Mode).");
         });
         commands.register("/disconnect", "/disconnect", "Disconnect", args -> {
             noArguments(args); transport.disconnect(); print("Disconnected.");
@@ -144,7 +181,26 @@ public final class NetSyncClient implements AutoCloseable {
         transport.close(); output.close();
     }
     public static void main(String[] args) throws IOException {
+        boolean lanMode = false;
+        boolean insecureDemo = false;
+        Set<String> seen = new HashSet<>();
+        for (String arg : args) {
+            if (!Set.of("--lan", "--insecure-demo").contains(arg) || !seen.add(arg)) {
+                System.err.println("Usage: NetSyncClient [--insecure-demo --lan]");
+                System.exit(1);
+            }
+            if ("--lan".equals(arg)) lanMode = true;
+            if ("--insecure-demo".equals(arg)) insecureDemo = true;
+        }
+        if (lanMode && !insecureDemo) {
+            System.err.println("LAN CLI mode requires explicit --insecure-demo --lan.");
+            System.exit(1);
+        }
         try (NetSyncClient cli = new NetSyncClient(new TcpClient(), new PrintWriter(System.out, true))) {
+            if (lanMode) {
+                cli.print(NetworkAddressPolicy.LAN_WARNING);
+                cli.print("Use /connect-lan <ipv4> [tcp-port [udp-port]] --ack-unencrypted to connect to a LAN server.");
+            }
             Console console = System.console();
             if (console != null) cli.run(console);
             else cli.run(new InputStreamReader(System.in, StandardCharsets.UTF_8));

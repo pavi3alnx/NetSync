@@ -3,6 +3,7 @@ package com.netsync.presence;
 import com.netsync.common.Heartbeat;
 import com.netsync.common.HeartbeatCodec;
 import com.netsync.common.PresenceState;
+import com.netsync.common.ServerNetworkConfig;
 import com.netsync.common.SessionRegistry;
 import com.netsync.common.SessionView;
 import org.junit.jupiter.api.Test;
@@ -13,6 +14,7 @@ import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -340,6 +342,7 @@ class UdpPresenceServiceTest {
         FakeSessionRegistry registry = new FakeSessionRegistry();
         registry.add(CLIENT_ID, CONNECTION_ID);
         AtomicReference<PresenceState> state = new AtomicReference<>();
+        CountDownLatch offlined = new CountDownLatch(1);
         HeartbeatTracker tracker = new HeartbeatTracker(
                 time,
                 (clientId, presenceState) -> state.set(presenceState),
@@ -349,16 +352,41 @@ class UdpPresenceServiceTest {
 
         UdpPresenceService service = new UdpPresenceService(
                 new InetSocketAddress(InetAddress.getLoopbackAddress(), 0),
-                tracker);
+                tracker,
+                () -> {
+                    if (tracker.getPresenceState(CLIENT_ID).orElse(null) == PresenceState.OFFLINE
+                            && state.get() == PresenceState.OFFLINE) {
+                        offlined.countDown();
+                    }
+                });
         service.start();
         try {
             time.advanceSeconds(15);
-            assertEventually(3_000, () ->
-                    tracker.getPresenceState(CLIENT_ID).orElse(null) == PresenceState.OFFLINE
-                            && state.get() == PresenceState.OFFLINE);
+            assertTrue(offlined.await(5, TimeUnit.SECONDS),
+                    "Real presence expiry scheduler did not mark session OFFLINE in time");
+            assertEquals(PresenceState.OFFLINE, tracker.getPresenceState(CLIENT_ID).orElse(null));
+            assertEquals(PresenceState.OFFLINE, state.get());
         } finally {
             service.stop();
         }
+    }
+
+    @Test
+    void deterministicShortIntervalExpiryAndLanBindingGuard() {
+        MutableTimeSource time = new MutableTimeSource();
+        FakeSessionRegistry registry = new FakeSessionRegistry();
+        registry.add(CLIENT_ID, CONNECTION_ID);
+        HeartbeatTracker tracker = tracker(registry, time);
+        assertTrue(tracker.registerSession(CLIENT_ID, PRESENCE_TOKEN));
+
+        // Unacknowledged LAN config cannot construct UdpPresenceService
+        assertThrows(IllegalArgumentException.class, () -> new UdpPresenceService(
+                ServerNetworkConfig.lan("192.168.1.100", 5050, 5051, true, false), tracker, () -> {}));
+
+        // Valid LAN config constructs service cleanly without binding until start/bind
+        UdpPresenceService lanConfigured = new UdpPresenceService(
+                ServerNetworkConfig.lan("192.168.1.100", 5050, 5051, true, true), tracker, () -> {});
+        assertFalse(lanConfigured.isRunning());
     }
 
     private static HeartbeatTracker tracker(

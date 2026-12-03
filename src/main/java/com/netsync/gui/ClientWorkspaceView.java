@@ -1,5 +1,6 @@
 package com.netsync.gui;
 
+import com.netsync.common.NetworkMode;
 import com.netsync.common.PresenceState;
 import com.netsync.common.SessionView;
 import javafx.animation.KeyFrame;
@@ -97,6 +98,7 @@ public final class ClientWorkspaceView extends BorderPane {
     private final HBox noticeBanner = new HBox(10);
     private final Label statusTcpLabel = new Label();
     private final Label statusUdpLabel = new Label();
+    private final Label statusModeTagLabel = new Label("Local Loopback Demo (No TLS)");
 
     public ClientWorkspaceView(ClientSessionController controller) {
         this.controller = Objects.requireNonNull(controller, "controller");
@@ -317,9 +319,8 @@ public final class ClientWorkspaceView extends BorderPane {
         statusUdpLabel.getStyleClass().add("text-secondary");
         Region spacer = new Region();
         HBox.setHgrow(spacer, Priority.ALWAYS);
-        Label demoTag = new Label("Local Loopback Demo (No TLS)");
-        demoTag.getStyleClass().add("text-secondary");
-        HBox bar = new HBox(14, statusTcpLabel, statusUdpLabel, spacer, demoTag);
+        statusModeTagLabel.getStyleClass().add("text-secondary");
+        HBox bar = new HBox(14, statusTcpLabel, statusUdpLabel, spacer, statusModeTagLabel);
         bar.getStyleClass().add("statusbar");
         return bar;
     }
@@ -335,8 +336,11 @@ public final class ClientWorkspaceView extends BorderPane {
         currentUserLabel.setText(session.username());
         currentUserIdLabel.setText("Client ID: " + session.clientId());
         statusTcpLabel.setText("TCP: " + controller.currentHost() + ":" + controller.currentTcpPort() + " (Connected)");
-        statusUdpLabel.setText("UDP Presence: :" + controller.currentUdpPort()
+        statusUdpLabel.setText("UDP Presence: " + controller.currentHost() + ":" + controller.currentUdpPort()
                 + " (heartbeat " + controller.heartbeatIntervalSeconds() + "s / expiry " + controller.presenceTimeoutSeconds() + "s)");
+        statusModeTagLabel.setText(controller.currentMode() == NetworkMode.LAN
+                ? "LAN Mode • Unencrypted Trusted-Network Demo (No TLS)"
+                : "Local Loopback Demo (No TLS)");
         hideNotice();
         peerTitleLabel.setText("Select a user to start chatting");
         peerStatusBadge.setVisible(false);
